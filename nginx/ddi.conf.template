@@ -1,0 +1,42 @@
+# Device-facing proxy: hawkBit's DDI API only. ${DEVICE_PORT} is filled in by
+# the nginx image's envsubst at start-up (it is the port published on the
+# device link, which the container can't see).
+#
+# Plain HTTP for the lab: no TLS on the device link. See README.md.
+
+server {
+    listen 8080;
+    server_name _;
+
+    # Devices only send small JSON feedback; the .swu goes the other way.
+    client_max_body_size 1m;
+
+    # DDI: /{tenant}/controller/v1/{controllerId}[/...], including the
+    # artifact downloads (softwaremodules/.../artifacts/<file>.swu).
+    location ~ ^/[A-Za-z0-9_.-]+/controller/ {
+        proxy_pass http://hawkbit:8080;
+        proxy_http_version 1.1;
+
+        # hawkBit builds the download links it returns from these
+        # ({protocolRequest}://{hostnameRequest}:{portRequest}), so they must
+        # name the address and port the device used, not the container's.
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port ${DEVICE_PORT};
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # Stream downloads instead of spooling them to disk, and pass Range
+        # requests and 206 replies through unchanged, so a device can resume
+        # an interrupted download.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # Everything else (Management API, UI, actuator) is not for devices.
+    location / {
+        return 404;
+    }
+}

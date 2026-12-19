@@ -1,0 +1,117 @@
+# hawkBit update server for the BeagleBone Black OTA lab. Run it through
+# ./hawkbit.sh (it creates .env, checks the device address and configures the
+# tenant); see README.md.
+#
+#   devices (10.0.0.0/24, quick-dhcp-server)
+#      |  http://${DEVICE_IP}:${DEVICE_PORT}/{tenant}/controller/...   (DDI only)
+#      v
+#   proxy (nginx) ---> hawkbit (monolith: DDI + Management API) ---> postgres
+#                         ^                                     \--> artifacts volume
+#   localhost only:       |
+#      http://127.0.0.1:${ADMIN_API_PORT}  Management API, Swagger UI
+#      http://127.0.0.1:${ADMIN_UI_PORT}   hawkbit-ui -> Management API
+name: bbb-fwu-server
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_DB: hawkbit
+      POSTGRES_USER: hawkbit
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?run ./hawkbit.sh init first}
+    volumes:
+      - db:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d hawkbit -U hawkbit"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # The monolith serves DDI (devices) and the Management API on 8080. It runs
+  # the database migrations itself at start-up. DMF / RabbitMQ are off by
+  # default in this image and not needed.
+  hawkbit:
+    image: hawkbit/hawkbit-update-server:${HAWKBIT_VERSION:?run ./hawkbit.sh init first}
+    environment:
+      PROFILES: postgresql
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/hawkbit
+      SPRING_DATASOURCE_USERNAME: hawkbit
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      # Users (all in the one tenant). "admin" keeps its name but gets the
+      # password from .env instead of "admin". "ci" may only create and upload
+      # software modules and distribution sets (REPOSITORY_ADMIN), not assign
+      # them to targets or change the tenant configuration.
+      # Forwarded headers (X-Forwarded-Proto/Host/Port, from which hawkBit
+      # builds the artifact download links it hands to devices) are trusted
+      # from the proxy only.
+      SPRING_APPLICATION_JSON: >-
+        {
+        "hawkbit.security.user.admin.tenant": "${HAWKBIT_TENANT}",
+        "hawkbit.security.user.admin.password": "{noop}${HAWKBIT_ADMIN_PASSWORD:?run ./hawkbit.sh init first}",
+        "hawkbit.security.user.admin.roles": "TENANT_ADMIN",
+        "hawkbit.security.user.ci.tenant": "${HAWKBIT_TENANT}",
+        "hawkbit.security.user.ci.password": "{noop}${HAWKBIT_CI_PASSWORD:?run ./hawkbit.sh init first}",
+        "hawkbit.security.user.ci.roles": "REPOSITORY_ADMIN",
+        "hawkbit.server.security.forwarded.trusted-proxies": "172.31.77.10"
+        }
+    volumes:
+      # org.eclipse.hawkbit artifact store: ./artifactrepo in the image's /app.
+      # Artifacts are referenced from the database by hash: back up both together.
+      - artifacts:/app/artifactrepo
+    networks:
+      backend:
+        ipv4_address: 172.31.77.20
+    ports:
+      - "127.0.0.1:${ADMIN_API_PORT}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Web UI. It logs in to the Management API with the user's own credentials.
+  ui:
+    image: hawkbit/hawkbit-ui:${HAWKBIT_VERSION}
+    environment:
+      SPRING_APPLICATION_JSON: '{"hawkbit.server.mgmtUrl": "http://hawkbit:8080"}'
+    networks:
+      - backend
+    ports:
+      - "127.0.0.1:${ADMIN_UI_PORT}:8088"
+    depends_on:
+      - hawkbit
+    restart: unless-stopped
+
+  # Device-facing reverse proxy: only /{tenant}/controller/... is passed on.
+  # Published on the device link's host address only (quick-dhcp-server's
+  # LINK_IP), so Docker refuses to start it until that address exists:
+  # start quick-dhcp-server first (./hawkbit.sh up checks this).
+  proxy:
+    image: nginx:1.30.9-alpine
+    environment:
+      DEVICE_PORT: ${DEVICE_PORT}
+      # Only the vars listed here are substituted in the template; nginx's own
+      # $variables are left alone.
+      NGINX_ENVSUBST_FILTER: ^DEVICE_
+    volumes:
+      - ./nginx/ddi.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      backend:
+        ipv4_address: 172.31.77.10
+    ports:
+      - "${DEVICE_IP:?run ./hawkbit.sh init first}:${DEVICE_PORT}:8080"
+    depends_on:
+      - hawkbit
+    restart: unless-stopped
+
+networks:
+  backend:
+    ipam:
+      config:
+        - subnet: 172.31.77.0/24
+
+volumes:
+  db:
+  artifacts:
