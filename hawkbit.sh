@@ -117,7 +117,7 @@ cmd_up() {
 	cmd_configure
 }
 
-# Tenant configuration and software model (plan B3, B4). Idempotent: run it
+# Tenant configuration and software model. Idempotent: run it
 # again after changing the token or polling times in .env.
 #   software module types: os (built in: root filesystem only, hockey-update-rootfs)
 #                          os-bootloader (root filesystem and bootloader, hockey-update)

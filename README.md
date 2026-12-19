@@ -3,9 +3,8 @@
 A self-hosted [Eclipse hawkBit](https://eclipse.dev/hawkbit/) server, in
 Docker Compose, that BeagleBone Black boards running the `bbb-ota` build of
 [yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky) poll for
-firmware updates. It implements Part B (B1–B6) of
-`yocto-hockey-poky/docs/ota-hawkbit-and-flasher-plan.md`; the device side is
-in `yocto-hockey-poky/README-OTA.md`.
+firmware updates. The device side is in
+[README-OTA.md](https://github.com/ruvi-d/yocto-hockey-poky/blob/main/README-OTA.md).
 
 The server only stores and hands out `.swu` bundles that the build has
 already signed and encrypted. It never holds the signing key, the CA key or
@@ -63,7 +62,7 @@ quick-dhcp-server's. TLS is the first thing to add before any other use (see
 - turns on gateway token authentication with `HAWKBIT_GATEWAY_TOKEN`;
 - sets the polling time and overdue time (`HAWKBIT_POLLING_TIME`,
   `HAWKBIT_POLLING_OVERDUE_TIME`, 5 minutes each);
-- creates the software model (plan B4):
+- creates the software model:
 
   | Kind | Key | Holds |
   |---|---|---|
@@ -87,7 +86,7 @@ Both users are in tenant `DEFAULT`, with passwords from `.env`:
 Passwords are set in plain text (`{noop}`) in the container's environment,
 from `.env`. To change one, edit `.env` and run `./hawkbit.sh up`.
 
-## Device build (yocto-hockey-poky)
+## Device build ([yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky))
 
 Add the output of `./hawkbit.sh local-conf` to
 `bitbake-builds/hockey-bbb-ota/build/conf/local.conf` (not tracked by git):
@@ -149,7 +148,7 @@ and credentials from the environment instead of `.env`: `HAWKBIT_MGMT_URL`,
   group: the bootloader is not A/B, and a board whose bootloader update fails
   needs a reflash.
 
-## Checking the server (plan B6)
+## Checking the server
 
 Simulate a device (this creates target `bbb-test`):
 
@@ -204,7 +203,7 @@ afterwards, in the UI or with
   The freshly flashed board keeps its bbb-flasher lease (`192.168.77.x`)
   until it renews it, and can't reach `10.0.0.1` until then: power-cycle
   it, or run `ifdown eth0; ifup eth0` on its serial console. A reflash
-  clears the board's U-Boot environment (plan B0), so its old action state
+  clears the board's U-Boot environment, so its old action state
   is gone. hawkBit keeps the target and its history.
 
 ## Not done yet
@@ -214,5 +213,4 @@ afterwards, in the UI or with
   or a DNS name served on the link.
 - Per-target security tokens, or mutual TLS, instead of the shared gateway
   token.
-- Failure-path tests (rollback, wrong signing key): see Part C,
-  `yocto-hockey-poky/docs/ota-failure-tests-plan.md`.
+- Failure-path tests (rollback, wrong signing key).

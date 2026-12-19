@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Uploads one signed and encrypted .swu bundle to hawkBit through the
-# Management API, as the plan's B4 upload flow, ready for CI:
+# Management API, ready for CI:
 #   1. create a software module (type from the file name: hockey-update-rootfs-*
 #      -> os, hockey-update-* -> os-bootloader);
 #   2. upload the .swu as its only artifact (hawkBit checks the SHA-256);
