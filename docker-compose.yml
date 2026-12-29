@@ -3,7 +3,8 @@
 # and configures the tenant); see README.md.
 #
 #   devices (on the device link's subnet)
-#      |  http://${DEVICE_IP}:${DEVICE_PORT}/{tenant}/controller/...   (DDI only)
+#      |  https://${DEVICE_IP}:${DEVICE_TLS_PORT}/{tenant}/controller/...   (DDI only)
+#      |  http://${DEVICE_IP}:${DEVICE_PORT}/   (only redirects to https)
 #      v
 #   proxy (nginx) ---> hawkbit (monolith: DDI + Management API) ---> postgres
 #                         ^                                     \--> artifacts volume
@@ -81,23 +82,27 @@ services:
     depends_on:
       - hawkbit
 
-  # Device-facing reverse proxy: only /{tenant}/controller/... is passed on.
+  # Device-facing reverse proxy: only /{tenant}/controller/... is passed on, over
+  # TLS. ./hawkbit.sh makes the certificate, in tls/server. Never mount tls/ca
+  # here: it has the CA key.
   # Published on the device link's host address only: ./hawkbit.sh up <iface>
   # sets DEVICE_IP to that interface's address. The default is for the commands
   # that don't need it, such as down and logs.
   proxy:
     image: nginx:1.30.9-alpine
     environment:
-      DEVICE_PORT: ${DEVICE_PORT}
+      DEVICE_TLS_PORT: ${DEVICE_TLS_PORT:-443}
       # Only the vars listed here are substituted in the template; nginx's own
       # $variables are left alone.
       NGINX_ENVSUBST_FILTER: ^DEVICE_
     volumes:
       - ./nginx/ddi.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./tls/server:/etc/nginx/tls:ro
     networks:
       backend:
         ipv4_address: 172.31.77.10
     ports:
+      - "${DEVICE_IP:-127.0.0.1}:${DEVICE_TLS_PORT:-443}:8443"
       - "${DEVICE_IP:-127.0.0.1}:${DEVICE_PORT}:8080"
     depends_on:
       - hawkbit

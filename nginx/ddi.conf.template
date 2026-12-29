@@ -1,12 +1,23 @@
-# Device-facing proxy: hawkBit's DDI API only. ${DEVICE_PORT} is filled in by
-# the nginx image's envsubst at start-up (it is the port published on the
-# device link, which the container can't see).
-#
-# Plain HTTP for the lab: no TLS on the device link. See README.md.
+# Device-facing proxy: hawkBit's DDI API only, over TLS. ${DEVICE_TLS_PORT} is
+# filled in by the nginx image's envsubst at start-up (it is the port published
+# on the device link, which the container can't see). See README.md.
 
+# HTTP only redirects. This is no way in for a board with an http:// URL: curl,
+# and so SWUpdate, does not send the gateway token on to another port.
 server {
     listen 8080;
     server_name _;
+    return 308 https://$host:${DEVICE_TLS_PORT}$request_uri;
+}
+
+server {
+    listen 8443 ssl;
+    server_name _;
+
+    # From ./hawkbit.sh (tls/server); the boards have the CA certificate.
+    ssl_certificate     /etc/nginx/tls/server.cert.pem;
+    ssl_certificate_key /etc/nginx/tls/server.key.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
 
     # Devices only send small JSON feedback; the .swu goes the other way.
     client_max_body_size 1m;
@@ -23,7 +34,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Port ${DEVICE_PORT};
+        proxy_set_header X-Forwarded-Port ${DEVICE_TLS_PORT};
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
         # Stream downloads instead of spooling them to disk, and pass Range

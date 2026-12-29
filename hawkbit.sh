@@ -7,6 +7,7 @@
 #   ./hawkbit.sh configure          (again) set up the tenant and the software model
 #   ./hawkbit.sh status             containers, and whether DDI answers on the device link
 #   ./hawkbit.sh local-conf         print the HOCKEY_HAWKBIT_* lines for yocto local.conf
+#   ./hawkbit.sh ca-cert            print the CA certificate the boards need (hawkbit-ca.pem)
 #   ./hawkbit.sh logs [svc]         follow the logs
 #   ./hawkbit.sh down               stop and remove the containers (keeps the volumes)
 #   ./hawkbit.sh purge [-y]         down, and delete the volumes: database and artifacts
@@ -18,6 +19,19 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$DIR/.env"
+
+# TLS on the device link. The CA is what the boards trust: it is made once, and
+# replacing it locks out every board until it gets an image with the new one.
+# Only $TLS_DIR/server is mounted in the proxy, never the CA key.
+TLS_DIR="$DIR/tls"
+CA_CERT="$TLS_DIR/ca/ca.cert.pem"
+CA_KEY="$TLS_DIR/ca/ca.key.pem"
+SERVER_CERT="$TLS_DIR/server/server.cert.pem"
+SERVER_KEY="$TLS_DIR/server/server.key.pem"
+CA_DAYS=3650
+SERVER_DAYS=825
+# "up" replaces a server certificate with fewer days left than this.
+RENEW_DAYS=90
 
 die() { echo "hawkbit.sh: $*" >&2; exit 1; }
 
@@ -37,6 +51,8 @@ load_env() {
 	set -a
 	# shellcheck source=/dev/null
 	. "$ENV_FILE"
+	# Not in .env files made before TLS.
+	DEVICE_TLS_PORT="${DEVICE_TLS_PORT:-443}"
 	set +a
 	MGMT="http://127.0.0.1:${ADMIN_API_PORT}"
 }
@@ -57,7 +73,9 @@ cmd_init() {
 HAWKBIT_VERSION=1.2.2
 HAWKBIT_TENANT=DEFAULT
 
-# Port of the device API (DDI), on the address of the interface given to "up".
+# HTTPS port of the device API (DDI), on the address of the interface given to "up".
+DEVICE_TLS_PORT=443
+# HTTP port on the same address. It only redirects to HTTPS.
 DEVICE_PORT=80
 
 # Admin side, on 127.0.0.1 only.
@@ -90,9 +108,78 @@ find_device_ip() {
 	export DEVICE_IP="${DEVICE_CIDR%/*}"
 }
 
-# Address:port that the running proxy is published on; empty if it is not running.
+# device_addr <container port>: address:port that the running proxy publishes it
+# on (8443 is HTTPS, 8080 HTTP); empty if it is not running.
 device_addr() {
-	compose port proxy 8080 2>/dev/null || true
+	compose port proxy "$1" 2>/dev/null || true
+}
+
+# Creates the CA, unless there is one. Never replaces it.
+ensure_ca() {
+	if [[ -e "$CA_CERT" ]]; then
+		openssl x509 -in "$CA_CERT" -noout -checkend $((365 * 86400)) >/dev/null ||
+			echo "WARNING: the CA certificate ($CA_CERT) expires in less than a year. Boards need an image with a new one before that." >&2
+		return 0
+	fi
+	if [[ -e "$CA_KEY" || -e "$SERVER_CERT" ]]; then
+		die "$CA_CERT is missing, but there was a CA: restore tls/ca from a backup. To start over with a new CA, which locks out the boards until they get a new image, remove $TLS_DIR first"
+	fi
+	echo "Creating the CA for the device link (tls/ca)"
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -sha256 -days "$CA_DAYS" \
+		-keyout "$CA_KEY.tmp" -out "$CA_CERT.tmp" -config <(printf '%s\n' \
+			'[req]' 'prompt=no' 'distinguished_name=dn' 'x509_extensions=ext' \
+			'[dn]' 'O=bbb-fwu-server' 'CN=bbb-fwu-server device link CA' \
+			'[ext]' 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+			'keyUsage=critical,keyCertSign,cRLSign' 'subjectKeyIdentifier=hash') 2>/dev/null ||
+		die "openssl could not create the CA"
+	mv "$CA_KEY.tmp" "$CA_KEY"
+	mv "$CA_CERT.tmp" "$CA_CERT"
+	chmod 644 "$CA_CERT"
+}
+
+# Prints why the server certificate can't be used for DEVICE_IP; nothing if it can.
+server_cert_problem() {
+	if [[ ! -e "$SERVER_CERT" || ! -e "$SERVER_KEY" ]]; then
+		echo "there is none"
+	elif ! openssl x509 -in "$SERVER_CERT" -noout -checkend $((RENEW_DAYS * 86400)) >/dev/null; then
+		echo "the old one has less than $RENEW_DAYS days left"
+	elif ! openssl verify -CAfile "$CA_CERT" -purpose sslserver "$SERVER_CERT" >/dev/null 2>&1; then
+		echo "the old one is not from this CA"
+	elif ! openssl verify -CAfile "$CA_CERT" -verify_ip "$DEVICE_IP" "$SERVER_CERT" >/dev/null 2>&1; then
+		echo "the old one is for another address"
+	elif [[ "$(openssl x509 -in "$SERVER_CERT" -noout -pubkey)" != "$(openssl pkey -in "$SERVER_KEY" -pubout 2>/dev/null)" ]]; then
+		echo "the old one does not match its key"
+	fi
+}
+
+# Makes sure there is a CA, and a server certificate from it for DEVICE_IP. Sets
+# CERT_ISSUED to 1 if the server certificate is new, so the proxy has to load it.
+ensure_certs() {
+	local why
+	CERT_ISSUED=0
+	(umask 077 && mkdir -p "$TLS_DIR/ca" "$TLS_DIR/server")
+	ensure_ca
+	why="$(server_cert_problem)"
+	[[ -n "$why" ]] || return 0
+
+	[[ -e "$CA_KEY" ]] || die "a new server certificate is needed ($why), but $CA_KEY is missing: bring it back from where it is kept"
+	echo "Issuing a server certificate for $DEVICE_IP, $SERVER_DAYS days ($why)"
+	openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj "/O=bbb-fwu-server/CN=$DEVICE_IP" \
+		-keyout "$SERVER_KEY.tmp" 2>/dev/null |
+		openssl x509 -req -sha256 -days "$SERVER_DAYS" -CA "$CA_CERT" -CAkey "$CA_KEY" \
+			-set_serial "0x$(openssl rand -hex 16)" -out "$SERVER_CERT.tmp" -extfile <(printf '%s\n' \
+				'basicConstraints=critical,CA:FALSE' \
+				'keyUsage=critical,digitalSignature' \
+				'extendedKeyUsage=serverAuth' \
+				"subjectAltName=IP:$DEVICE_IP" \
+				'subjectKeyIdentifier=hash' \
+				'authorityKeyIdentifier=keyid') 2>/dev/null ||
+		die "openssl could not issue the server certificate"
+	mv "$SERVER_KEY.tmp" "$SERVER_KEY"
+	mv "$SERVER_CERT.tmp" "$SERVER_CERT"
+	why="$(server_cert_problem)"
+	[[ -z "$why" ]] || die "the new server certificate is not usable: $why"
+	CERT_ISSUED=1
 }
 
 # api <method> <path> [curl args...]: Management API call as admin; prints the body,
@@ -120,11 +207,16 @@ wait_ready() {
 }
 
 cmd_up() {
-	require_cmds docker curl jq ip
+	require_cmds docker curl jq ip openssl
 	load_env
 	find_device_ip "$@"
 	echo "Device link: $1, $DEVICE_CIDR"
+	ensure_certs
 	compose up -d
+	if [[ "$CERT_ISSUED" == 1 ]]; then
+		# nginx reads the certificate only when it starts.
+		compose up -d --no-deps --force-recreate proxy
+	fi
 	wait_ready
 	cmd_configure
 }
@@ -133,9 +225,10 @@ cmd_up() {
 # template all take effect. Checks what "up" needs first, so that a missing device
 # link doesn't leave a running server stopped.
 cmd_restart() {
-	require_cmds docker curl jq ip
+	require_cmds docker curl jq ip openssl
 	load_env
 	find_device_ip "$@"
+	ensure_certs
 	cmd_down
 	cmd_up "$@"
 }
@@ -201,10 +294,14 @@ cmd_status() {
 	compose ps
 	echo
 	local addr code
-	addr="$(device_addr)"
+	addr="$(device_addr 8443)"
 	if [[ -n "$addr" ]]; then
+		code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 --cacert "$CA_CERT" "https://$addr/" || true)"
+		echo "Device link https://$addr/: HTTP $code (404 expected: only /{tenant}/controller/ is served there; 000: no connection, or a bad certificate)"
+		echo "Server certificate: valid until $(openssl x509 -in "$SERVER_CERT" -noout -enddate | cut -d= -f2) (\"up\" renews it in the last $RENEW_DAYS days)"
+		addr="$(device_addr 8080)"
 		code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$addr/" || true)"
-		echo "Device link http://$addr/: HTTP $code (404 expected: only /{tenant}/controller/ is served there)"
+		echo "Device link http://$addr/: HTTP $code (308 expected: redirect to HTTPS)"
 	else
 		echo "Device link: the proxy is not running"
 	fi
@@ -216,14 +313,21 @@ cmd_status() {
 cmd_local_conf() {
 	load_env
 	local addr
-	addr="$(device_addr)"
+	addr="$(device_addr 8443)"
 	[[ -n "$addr" ]] || die "the proxy is not running: run ./hawkbit.sh up <iface> first"
 	cat <<EOF
-# hawkBit (bbb-fwu-server). Plain HTTP on the lab device link.
-HOCKEY_HAWKBIT_URL = "http://${addr%:80}"
+# hawkBit (bbb-fwu-server). The CA certificate is the output of
+# "./hawkbit.sh ca-cert", saved as hawkbit-ca.pem in the OTA keys folder.
+HOCKEY_HAWKBIT_URL = "https://${addr%:443}"
+HOCKEY_HAWKBIT_CAFILE = "\${HOCKEY_KEYS_DIR}/hawkbit-ca.pem"
 HOCKEY_HAWKBIT_TENANT = "${HAWKBIT_TENANT}"
 HOCKEY_HAWKBIT_GATEWAY_TOKEN = "${HAWKBIT_GATEWAY_TOKEN}"
 EOF
+}
+
+cmd_ca_cert() {
+	[[ -e "$CA_CERT" ]] || die "no CA yet: run ./hawkbit.sh up <iface> first"
+	cat "$CA_CERT"
 }
 
 cmd_logs() {
@@ -237,7 +341,7 @@ cmd_down() {
 }
 
 # Deletes everything hawkBit knows: targets, history, software, uploaded bundles.
-# Keeps .env. -y skips the confirmation.
+# Keeps .env, and tls/: the boards trust that CA. -y skips the confirmation.
 cmd_purge() {
 	local answer=""
 	case "${1:-}" in
@@ -247,7 +351,7 @@ cmd_purge() {
 	esac
 	load_env
 	if [[ "$answer" != yes ]]; then
-		echo "This deletes the hawkBit database and all uploaded artifacts, for good (.env is kept)."
+		echo "This deletes the hawkBit database and all uploaded artifacts, for good (.env and tls/ are kept)."
 		read -r -p "Type 'yes' to continue: " answer || true
 		[[ "$answer" == yes ]] || die "purge: aborted, nothing deleted"
 	fi
@@ -261,8 +365,9 @@ restart) shift; cmd_restart "$@" ;;
 configure) cmd_configure ;;
 status) cmd_status ;;
 local-conf) cmd_local_conf ;;
+ca-cert) cmd_ca_cert ;;
 logs) shift; cmd_logs "$@" ;;
 down) cmd_down ;;
 purge) shift; cmd_purge "$@" ;;
-*) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+*) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -1,2 +1,4 @@
 .env
 backup/
+# CA and server certificate of the device link, with their keys (hawkbit.sh)
+tls/
