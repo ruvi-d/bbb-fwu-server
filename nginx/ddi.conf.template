@@ -1,6 +1,29 @@
 # Device-facing proxy: hawkBit's DDI API only, over TLS. ${DEVICE_TLS_PORT} is
 # filled in by the nginx image's envsubst at start-up (it is the port published
-# on the device link, which the container can't see). See README.md.
+# on the device link, which the container can't see), and so are the other DEVICE_
+# variables, from docker-compose.yml. See README.md.
+
+# For the revoked serial numbers below; nginx wants it before the first map.
+map_hash_bucket_size 128;
+
+# The controller ID in the board's certificate; empty without a certificate. nginx has
+# refused certificates that are not from the device CA by the time this is used.
+map "$ssl_client_verify:$ssl_client_s_dn" $device_id {
+    default "";
+    "~^SUCCESS:CN=(?<cn>[a-z0-9.-]+),O=bbb-fwu-server$" $cn;
+}
+map $device_id $device_authority {
+    default "${DEVICE_CA_FP}";
+    ""      "";
+}
+
+# Serial numbers from ./hawkbit.sh revoke.
+map $ssl_client_serial $device_revoked {
+    default 0;
+    include /etc/nginx/tls/revoked.conf;
+}
+
+log_format ddi '$remote_addr [$time_local] cert=$device_id "$request" $status $body_bytes_sent';
 
 # HTTP only redirects. This is no way in for a board with an http:// URL: curl,
 # and so SWUpdate, does not send the gateway token on to another port.
@@ -19,12 +42,22 @@ server {
     ssl_certificate_key /etc/nginx/tls/server.key.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
+    # The boards' own certificates (./hawkbit.sh enroll).
+    ssl_client_certificate /etc/nginx/tls/device-ca.cert.pem;
+    ssl_verify_client      ${DEVICE_VERIFY_CLIENT};
+
+    access_log /var/log/nginx/access.log ddi;
+
     # Devices only send small JSON feedback; the .swu goes the other way.
     client_max_body_size 1m;
 
     # DDI: /{tenant}/controller/v1/{controllerId}[/...], including the
     # artifact downloads (softwaremodules/.../artifacts/<file>.swu).
     location ~ ^/[A-Za-z0-9_.-]+/controller/ {
+        if ($device_revoked) {
+            return 403;
+        }
+
         proxy_pass http://hawkbit:8080;
         proxy_http_version 1.1;
 
@@ -36,6 +69,11 @@ server {
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Port ${DEVICE_TLS_PORT};
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # hawkBit lets the board in if this is the controller ID in the URL. Always set
+        # both: that also removes any that a client sent. An empty one is not sent.
+        proxy_set_header X-Controller-Id $device_id;
+        proxy_set_header X-Authority $device_authority;
 
         # Stream downloads instead of spooling them to disk, and pass Range
         # requests and 206 replies through unchanged, so a device can resume
