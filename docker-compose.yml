@@ -92,9 +92,6 @@ services:
     image: nginx:1.30.9-alpine
     environment:
       DEVICE_TLS_PORT: ${DEVICE_TLS_PORT:-443}
-      # From DEVICE_AUTH: "on" asks every board for its certificate, "optional" also
-      # lets boards in that only have the gateway token.
-      DEVICE_VERIFY_CLIENT: ${DEVICE_VERIFY_CLIENT:-on}
       # Tells hawkBit that the proxy has checked the certificate (see hawkbit.sh).
       DEVICE_CA_FP: ${DEVICE_CA_FP:-}
       # Only the vars listed here are substituted in the template; nginx's own

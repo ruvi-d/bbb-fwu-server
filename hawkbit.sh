@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the hawkBit server for the BBB OTA lab. See README.md.
 #
-#   ./hawkbit.sh init               create .env with random passwords and token (once)
+#   ./hawkbit.sh init               create .env with random passwords (once)
 #   ./hawkbit.sh up <iface>         start (or update) the containers, then configure
 #   ./hawkbit.sh restart <iface>    down, then up (keeps the volumes)
 #   ./hawkbit.sh configure          (again) set up the tenant and the software model
@@ -70,14 +70,6 @@ load_env() {
 	. "$ENV_FILE"
 	# Not in .env files made before TLS.
 	DEVICE_TLS_PORT="${DEVICE_TLS_PORT:-443}"
-	# Not in .env files made before mutual TLS: their boards may only have the token.
-	DEVICE_AUTH="${DEVICE_AUTH:-both}"
-	# nginx's ssl_verify_client.
-	case "$DEVICE_AUTH" in
-	both) DEVICE_VERIFY_CLIENT=optional ;;
-	mtls) DEVICE_VERIFY_CLIENT=on ;;
-	*) die "DEVICE_AUTH in .env must be both or mtls, not '$DEVICE_AUTH'" ;;
-	esac
 	set +a
 	find_device_ca_fp
 	MGMT="http://127.0.0.1:${ADMIN_API_PORT}"
@@ -114,10 +106,6 @@ DEVICE_TLS_PORT=443
 # HTTP port on the same address. It only redirects to HTTPS.
 DEVICE_PORT=80
 
-# How boards log in: "mtls", only with their own certificate (./hawkbit.sh enroll), or
-# "both", also with the shared gateway token, while boards move to certificates.
-DEVICE_AUTH=mtls
-
 # Admin side, on 127.0.0.1 only.
 ADMIN_API_PORT=8080
 ADMIN_UI_PORT=8088
@@ -131,9 +119,6 @@ DB_PASSWORD=$(rand 32)
 HAWKBIT_ADMIN_PASSWORD=$(rand 24)
 # User "ci" (REPOSITORY_ADMIN): uploads from CI, see swu-upload.sh.
 HAWKBIT_CI_PASSWORD=$(rand 24)
-# Gateway token shared by all devices (HOCKEY_HAWKBIT_GATEWAY_TOKEN). Only accepted
-# with DEVICE_AUTH=both.
-HAWKBIT_GATEWAY_TOKEN=$(rand 40)
 EOF
 	echo "Wrote $ENV_FILE (mode 600). Next: ./hawkbit.sh up <iface>"
 }
@@ -339,15 +324,8 @@ cmd_restart() {
 	cmd_up "$@"
 }
 
-auth_text() {
-	case "$DEVICE_AUTH" in
-	both) echo "their certificate or the gateway token (DEVICE_AUTH=both)" ;;
-	mtls) echo "their certificate only (DEVICE_AUTH=mtls)" ;;
-	esac
-}
-
 # Tenant configuration and software model. Idempotent: run it
-# again after changing the token or polling times in .env.
+# again after changing the polling times in .env.
 #   software module types: os (built in: root filesystem only, hockey-update-os)
 #                          full (root filesystem and bootloader, hockey-update-full)
 #   distribution set type: hockey-ota, one module of either type (swu-upload.sh
@@ -357,14 +335,12 @@ cmd_configure() {
 	load_env
 	[[ -n "$DEVICE_CA_FP" ]] || die "no device CA yet: run ./hawkbit.sh up <iface> first"
 
-	echo "Tenant ${HAWKBIT_TENANT}: boards log in with $(auth_text), polling ${HAWKBIT_POLLING_TIME} (overdue ${HAWKBIT_POLLING_OVERDUE_TIME})"
-	jq -n --arg token "$HAWKBIT_GATEWAY_TOKEN" \
-		--arg authority "$DEVICE_CA_FP" --argjson token_on "$([[ "$DEVICE_AUTH" == both ]] && echo true || echo false)" \
+	echo "Tenant ${HAWKBIT_TENANT}: boards log in with their certificate, polling ${HAWKBIT_POLLING_TIME} (overdue ${HAWKBIT_POLLING_OVERDUE_TIME})"
+	jq -n --arg authority "$DEVICE_CA_FP" \
 		--arg poll "$HAWKBIT_POLLING_TIME" --arg overdue "$HAWKBIT_POLLING_OVERDUE_TIME" '{
 			"authentication.header.enabled": true,
 			"authentication.header.authority": $authority,
-			"authentication.gatewaytoken.enabled": $token_on,
-			"authentication.gatewaytoken.key": $token,
+			"authentication.gatewaytoken.enabled": false,
 			"authentication.targettoken.enabled": false,
 			"pollingTime": $poll,
 			"pollingOverdueTime": $overdue
@@ -410,14 +386,12 @@ cmd_status() {
 	load_env
 	compose ps
 	echo
-	local addr code expected="404 expected: only /{tenant}/controller/ is served there"
-	[[ "$DEVICE_AUTH" == both ]] || expected="400 expected: no client certificate"
+	local addr code
 	addr="$(device_addr 8443)"
 	if [[ -n "$addr" ]]; then
 		code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 --cacert "$CA_CERT" "https://$addr/" || true)"
-		echo "Device link https://$addr/: HTTP $code ($expected; 000: no connection, or a bad certificate)"
+		echo "Device link https://$addr/: HTTP $code (400 expected: no client certificate; 000: no connection, or a bad certificate)"
 		echo "Server certificate: valid until $(openssl x509 -in "$SERVER_CERT" -noout -enddate | cut -d= -f2) (\"up\" renews it in the last $RENEW_DAYS days)"
-		echo "Boards log in with $(auth_text)"
 		addr="$(device_addr 8080)"
 		code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$addr/" || true)"
 		echo "Device link http://$addr/: HTTP $code (308 expected: redirect to HTTPS)"
@@ -512,7 +486,6 @@ cmd_revoke() {
 	[[ ${#certs[@]} -gt 0 ]] || die "$1 has no certificate"
 	revoke_certs "${certs[@]}"
 	echo "Revoked ${#certs[@]} certificate(s) of $1"
-	[[ "$DEVICE_AUTH" == mtls ]] || echo "It can still log in with the gateway token, until DEVICE_AUTH=mtls."
 }
 
 # Every board that hawkBit knows or that has a certificate.
@@ -548,8 +521,6 @@ cmd_local_conf() {
 HOCKEY_HAWKBIT_URL = "https://${addr%:443}"
 HOCKEY_HAWKBIT_CAFILE = "\${HOCKEY_KEYS_DIR}/hawkbit-ca.pem"
 HOCKEY_HAWKBIT_TENANT = "${HAWKBIT_TENANT}"
-# Boards log in with their own certificate: ./hawkbit.sh enroll <ip>, for each board.
-HOCKEY_HAWKBIT_MTLS = "1"
 EOF
 }
 

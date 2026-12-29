@@ -25,8 +25,7 @@ map $ssl_client_serial $device_revoked {
 
 log_format ddi '$remote_addr [$time_local] cert=$device_id "$request" $status $body_bytes_sent';
 
-# HTTP only redirects. This is no way in for a board with an http:// URL: curl,
-# and so SWUpdate, does not send the gateway token on to another port.
+# HTTP only redirects.
 server {
     listen 8080;
     server_name _;
@@ -44,7 +43,7 @@ server {
 
     # The boards' own certificates (./hawkbit.sh enroll).
     ssl_client_certificate /etc/nginx/tls/device-ca.cert.pem;
-    ssl_verify_client      ${DEVICE_VERIFY_CLIENT};
+    ssl_verify_client      on;
 
     access_log /var/log/nginx/access.log ddi;
 

@@ -66,7 +66,6 @@ to the board:
 | DDI API | Direct Device Integration: the HTTP API that devices poll. The only API reachable from the device link. |
 | Management API | The REST API behind the UI and the scripts here. Localhost only. |
 | Enrolling | Giving a board its own certificate, with `./hawkbit.sh enroll`. Not a hawkBit term. |
-| Gateway token | A secret shared by all devices of the tenant, which they send with every DDI request. Here only for boards that don't have a certificate yet (`DEVICE_AUTH=both`). |
 
 ### SWUpdate (device)
 
@@ -110,7 +109,7 @@ and internet access (NAT):
 ## Use
 
 ```sh
-./hawkbit.sh init         # once: .env with random passwords and gateway token (mode 600, git-ignored)
+./hawkbit.sh init         # once: .env with random passwords (mode 600, git-ignored)
 ./hawkbit.sh up <iface>   # make certificates if needed, start/update the containers, wait, configure the tenant
 ./hawkbit.sh restart <iface> # down, then up (the database and artifacts volumes stay)
 ./hawkbit.sh status       # containers, and checks of both endpoints
@@ -130,7 +129,8 @@ and see [Changing the server's address](#changing-the-servers-address).
 
 `up` runs `configure`, which can also be run on its own. It is idempotent and:
 
-- sets how boards log in, from `DEVICE_AUTH` (see [Enrolling a board](#enrolling-a-board));
+- makes hawkBit accept the boards' certificates, and nothing else (see
+  [Enrolling a board](#enrolling-a-board));
 - sets the polling time and overdue time (`HAWKBIT_POLLING_TIME`,
   `HAWKBIT_POLLING_OVERDUE_TIME`, 5 minutes each);
 - creates the software model:
@@ -198,28 +198,12 @@ If the board already has a certificate, the script asks first (`-y` to skip), an
 revokes the old one. `./hawkbit.sh devices` lists the boards that are enrolled.
 
 The proxy checks the certificate and passes its controller ID to hawkBit, which only
-accepts it for that board's own URLs. `DEVICE_AUTH` in `.env` says what else is accepted:
+accepts it for that board's own URLs.
 
-| `DEVICE_AUTH` | Boards log in with |
-|---|---|
-| `mtls` (in a new `.env`) | Their certificate only |
-| `both` (if it is not set) | Their certificate or the shared gateway token |
-
-`./hawkbit.sh revoke <id>` shuts out a board at once, with 403. With `both`, it can
-still use the gateway token.
+`./hawkbit.sh revoke <id>` shuts out a board at once, with 403, until it is enrolled again.
 
 Without SSH, `./hawkbit.sh sign-csr <id> <file>` signs a certificate request and prints
 the certificate. The board's file is the key followed by the certificate.
-
-To move boards from the token to certificates:
-
-1. With `DEVICE_AUTH=both`, enroll every board. An image without mutual TLS ignores the
-   certificate.
-2. Deploy an image built with `HOCKEY_HAWKBIT_MTLS = "1"`. A board that is not enrolled
-   refuses it, and the action fails.
-3. When every board uses its certificate (`cert=<controller ID>` in
-   `./hawkbit.sh logs proxy`), set `DEVICE_AUTH=mtls` and run `./hawkbit.sh up <iface>`.
-   A board that goes back to an image with only the token can't poll after that.
 
 ## Device build ([yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky))
 
@@ -237,7 +221,6 @@ Then add the output of `./hawkbit.sh local-conf` to
 HOCKEY_HAWKBIT_URL = "https://10.0.0.1"
 HOCKEY_HAWKBIT_CAFILE = "${HOCKEY_KEYS_DIR}/hawkbit-ca.pem"
 HOCKEY_HAWKBIT_TENANT = "DEFAULT"
-HOCKEY_HAWKBIT_MTLS = "1"
 ```
 
 After flashing a board, [enroll it](#enrolling-a-board). Until then it can't poll, but
@@ -329,8 +312,7 @@ The reply has `config.polling.sleep`. After a set is assigned to `bbb-test`
 it also has `_links.deploymentBase`. That document's
 `chunks[].artifacts[]._links.download-http.href` downloads the bundle with
 the same certificate, and honours `Range:` (HTTP 206). Another board's URL gets 401, a
-revoked certificate 403, and no certificate 400 (401 with `DEVICE_AUTH=both`, unless
-there is a gateway token). On the device link, anything outside
+revoked certificate 403, and no certificate 400. On the device link, anything outside
 `/{tenant}/controller/` gets 404, and port 8080 is closed. Port 80 answers everything with a redirect (308).
 Afterwards, run `./hawkbit.sh revoke bbb-test`, and delete `bbb-test` in the UI or with
 `curl -u admin:$HAWKBIT_ADMIN_PASSWORD -X DELETE http://127.0.0.1:8080/rest/v1/targets/bbb-test`.
@@ -496,12 +478,12 @@ extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
   ```
 
   Restore the same way into empty volumes (`tar xzf`), with the same `.env`
-  (database password, token) and `tls/`. Test the restore before relying on it.
+  (database password) and `tls/`. Test the restore before relying on it.
 - **Starting over**: `./hawkbit.sh purge` removes the containers and both
   volumes: targets, action history, software modules and uploaded bundles.
   `.env` and `tls/` are kept, so after `./hawkbit.sh up <iface>` the boards register again with
   the same certificates. There is no undo: take a backup first if in doubt.
-  For new passwords and a new token as well, delete `.env` after the purge
+  For new passwords as well, delete `.env` after the purge
   (not before) and run `./hawkbit.sh init`.
 - **Upgrading hawkBit**: change `HAWKBIT_VERSION` in `.env` (both
   hawkBit images use it) and run `./hawkbit.sh up <iface>`. hawkBit migrates the
@@ -524,11 +506,6 @@ extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
   clears the board's U-Boot environment, so its old action state
   is gone, and so is its certificate: enroll it again. hawkBit keeps the target
   and its history.
-
-## Not done yet
-
-- A DNS name for the server on the device link, in the certificate and the boards'
-  URL, so that its address can change without a new image.
 
 ## License
 
