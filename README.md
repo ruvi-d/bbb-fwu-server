@@ -36,6 +36,50 @@ token travels in the clear, and so do the bundles, which are signed and
 encrypted anyway. Use this only on an isolated segment like
 quick-dhcp-server's.
 
+## Terminology
+
+One build produces one bundle, and it keeps a one-to-one mapping all the way
+to the board:
+
+```
+ .swu bundle  =  artifact  -->  software module  -->  distribution set  -- assigned to -->  target
+ (SWUpdate)      (the file)     (name, version,       (what gets            = an action     (a board)
+                                 type os or full)      deployed)
+```
+
+### hawkBit (server)
+
+| Term | Meaning here |
+|---|---|
+| Tenant | An isolated set of targets, software and settings. Only `DEFAULT` is used. It is part of the device URL: `/DEFAULT/controller/...`. |
+| Target | One board. It is created on the board's first poll, with no need to register it first. |
+| Controller ID | The target's unique ID, chosen by the device: `bbb-<eth0 MAC, no colons>`. |
+| Attributes | Key/value pairs that the device reports about itself: `board`, `hwrevision`, `version`. Target filters can use them. |
+| Artifact | An uploaded file: the `.swu`. |
+| Software module | A named, versioned holder for artifacts. Its *type* says what is inside: `os` or `full`. |
+| Distribution set | What is deployed to a target: a named, versioned group of software modules. Its *type* (`hockey-ota`) says which module types it may hold. Here it always holds one module. |
+| Assignment, action | Assigning a set to a target creates an action, which tracks that one deployment until the device reports success or failure. |
+| Target filter | A saved query that selects targets, such as `attribute.board==beaglebone-black`. |
+| Rollout | Assigns one set to all targets that match a filter, group by group, and stops if too many fail. |
+| DDI API | Direct Device Integration: the HTTP API that devices poll. The only API reachable from the device link. |
+| Management API | The REST API behind the UI and the scripts here. Localhost only. |
+| Gateway token | A secret shared by all devices of the tenant, which they send with every DDI request. |
+
+### SWUpdate (device)
+
+| Term | Meaning here |
+|---|---|
+| `.swu` bundle | A cpio archive with `sw-description`, its signature, and the files to install. |
+| `sw-description` | The bundle's manifest: which file goes to which partition, for which board, and what to run or set afterwards. |
+| suricatta | SWUpdate's daemon mode that polls a server, here hawkBit over DDI. Configured in `/etc/swupdate.cfg`. |
+| Hardware compatibility | The board name and revision the device passes with `-H` (`beaglebone-black:1.0`). SWUpdate refuses a bundle whose `sw-description` does not list them. |
+| Software set and mode | The part of `sw-description` to install, chosen on the device with `-e <set>,<mode>`. Here the set is `stable` and the mode is `copy-a` or `copy-b`. |
+| Slot (A/B) | One of the two root filesystem partitions. An update is written to the slot that is not running, and the board then boots from it. |
+| `bootenv` | U-Boot variables that SWUpdate writes last, to make U-Boot try the new slot. |
+| `ustate` | The update state, kept in the U-Boot environment across the reboot: installed, confirmed or failed. SWUpdate reports it to hawkBit, which closes the action. |
+
+SWUpdate's "software set" and hawkBit's "distribution set" are unrelated.
+
 ## Requirements
 
 - Linux with Docker and the Compose v2 plugin, your user in the `docker`
@@ -172,6 +216,152 @@ DDI call gets 401. On the device link, anything outside
 `/{tenant}/controller/` gets 404, and port 8080 is closed. Delete `bbb-test`
 afterwards, in the UI or with
 `curl -u admin:$HAWKBIT_ADMIN_PASSWORD -X DELETE http://127.0.0.1:8080/rest/v1/targets/bbb-test`.
+
+## Supporting another board or image
+
+One server can serve several boards and images at once. Most of the work is
+in the device build. The server needs no new containers, proxy rules or
+tokens: any device that has the gateway token and polls the DDI API shows up
+as a target.
+
+Only the BeagleBone Black with `hockey-ota-image` has been built and tested.
+Treat the steps below as a checklist, not as a tested port. Paths are in
+`meta-hockey-ota/` of
+[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky) unless
+noted.
+
+### 1. Choose the names
+
+The examples below add a Raspberry Pi 4:
+
+| Name | BeagleBone Black | Example | Where it is used |
+|---|---|---|---|
+| Yocto machine | `beaglebone-yocto` | `raspberrypi4-64` | Bundle file name |
+| SWUpdate board and revision | `beaglebone-black:1.0` | `raspberrypi4:1.0` | `-H`, `sw-description`, `board` and `hwrevision` attributes |
+| Controller ID prefix | `bbb-` | `rpi4-` | Target names in hawkBit |
+| Module and set name | `hockey-update-os` | `hockey-update-os-rpi4` | `swu-upload.sh --name` |
+
+### 2. Device build: a different image on the same board
+
+To only add packages, change `hockey-ota-image` and publish as usual. Nothing
+else is needed. For a separate image:
+
+1. Create the image recipe next to `recipes-core/images/hockey-ota-image.bb`
+   and have it `require` that file. It then keeps what updates depend on:
+   `packagegroup-hockey-ota`, the A/B partition layout, the `ext4.zst` output
+   and the 1 GiB root filesystem size.
+2. Create a bundle recipe next to `recipes-core/bundles/hockey-update-os_1.0.bb`,
+   with its own `sw-description` in a folder named after the recipe. After
+   `require hockey-update.inc`, set:
+
+   ```
+   HOCKEY_OTA_IMAGE = "my-image"
+   SWUPDATE_IMAGES_FSTYPES[my-image] = ".rootfs.ext4.zst"
+   ```
+
+3. Keep the two images apart. The hardware check cannot do it, because the
+   board is the same: each image's boards would accept the other's bundles.
+   Give the new image its own build configuration in `hockey-poky.conf.json`
+   (repo root), modelled on `bbb-ota`, and its own keys: set `HOCKEY_KEYS_DIR`
+   in that build's `local.conf`. A bundle for the other image then fails the
+   signature check.
+4. To let hawkBit filter on the image, add an `identify` entry (for example
+   `image`) to `recipes-core/hockey-ota-base/files/swupdate.cfg.in`. All images
+   of a build share this file, so fill the value in from a variable, as
+   `hockey-ota-base_1.0.bb` does for `@VERSION@`.
+
+### 3. Device build: a different board
+
+1. Add a configuration to `hockey-poky.conf.json` (repo root), modelled on
+   `bbb-ota`, with the new `machine/<machine>` fragment and any BSP layer it
+   needs.
+2. Go through the board-specific files. To keep the BeagleBone Black build
+   working, put the new board's copy of a recipe's file in a `<machine>/`
+   folder next to the original, where BitBake looks first, and use `:<machine>`
+   overrides in recipes. The U-Boot files are the exception: `files/hockey-ota/`
+   is searched before `files/<machine>/`, so give the new board's files other
+   names and list them in `SRC_URI` for that machine.
+
+   | File | What to change |
+   |---|---|
+   | `recipes-core/bundles/*/sw-description` | The `beaglebone-black` section name, `hardware-compatibility`, and the partition devices |
+   | `recipes-core/hockey-ota-base/files/09-hockey-swupdate-args` | `-H <board>:<revision>`, the `bbb-` prefix, and `eth0` if the interface has another name |
+   | `recipes-core/hockey-ota-base/files/swupdate.cfg.in` | The `board` and `hwrevision` attributes |
+   | `recipes-core/hockey-ota-base/files/hockey-boot-ok`, `hockey-grow-data` | Partition devices, bootloader file names |
+   | `recipes-core/base-files/base-files_%.bbappend` | The `/data` partition in `fstab` |
+   | `recipes-core/images/` | The `.wks` partition layout and `IMAGE_BOOT_FILES` |
+   | `recipes-core/bundles/hockey-update-full_1.0.bb` | The bootloader files (`MLO` is specific to TI SoCs) |
+   | `recipes-bsp/u-boot/files/hockey-ota/` | `boot.cmd` (MMC device, console, kernel format), and the environment location in both `hockey-ota.cfg` and `fw_env.config` |
+   | `COMPATIBLE_MACHINE` in the image, bundle and `hockey-ota-base` recipes | Allow the new machine |
+
+3. Keep the boot contract that updates and rollbacks rely on. The bootloader
+   must boot the slot in `hockey_slot`, pass `hockey.slot=<a|b>` to the kernel,
+   count boots while `upgrade_available=1`, and after too many go back to the
+   other slot with `ustate=3`. A board that does not boot with U-Boot needs its
+   own way to do this.
+
+The board name in `-H`, in `sw-description` and in the `board` attribute should
+be the same. The first two are what stops a board from installing a bundle
+made for another one.
+
+### 4. Server
+
+1. Add the output of `./hawkbit.sh local-conf` to the new build's `local.conf`.
+   The gateway token is the same for all boards.
+2. Check that the DHCP range has room for the new boards (see
+   [Requirements](#requirements)).
+3. Upload with a name of its own:
+
+   ```sh
+   ./swu-upload.sh --version 0.2.0 --name hockey-update-os-rpi4 \
+       hockey-update-os-raspberrypi4-64.swu
+   ```
+
+   Without `--name`, the script names every `hockey-update-os-*` bundle
+   `hockey-update-os`, whatever the board. The second board's upload of the
+   same version is then refused as a duplicate. A bundle whose file name starts
+   with neither `hockey-update-os-` nor `hockey-update-full-` needs `--type`
+   (`os` or `full`) as well. To avoid the options, add the new file name to the
+   `case "$BASE"` block in [swu-upload.sh](swu-upload.sh).
+4. Limit every rollout to the right boards with a target filter:
+   `attribute.board==raspberrypi4`, or `controllerId==rpi4-*`.
+
+**hawkBit does not check that a set fits a board.** As set up here, it lets you
+assign a BeagleBone Black set to any target. The device then refuses the
+bundle, provided the hardware names differ, and the action fails.
+
+To have hawkBit refuse it too, give each board its own distribution set type,
+and a *target type* that is compatible only with that set type. This needs
+changes to the scripts, which use `hockey-ota` for everything: create the types
+in `cmd_configure` in [hawkbit.sh](hawkbit.sh), and choose the set type in
+[swu-upload.sh](swu-upload.sh). Boards register without a target type, and a
+target without one accepts any set, so also set the type on each new target.
+
+### 5. Only for a new kind of bundle
+
+`os` and `full` suit any board. If a bundle holds something else, such as only
+an application, add a software module type:
+
+1. Create it in `cmd_configure` in [hawkbit.sh](hawkbit.sh), as is done for
+   `full`, and add it to the distribution set type's `optionalmodules`.
+2. Accept it in the `--type` check in [swu-upload.sh](swu-upload.sh).
+
+On a server that already has sets, use a new distribution set type instead of
+extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
+`configure` does not change one that exists. The alternative is
+`./hawkbit.sh purge`, which deletes everything.
+
+### 6. Try it on one board
+
+1. Flash the factory image, and check that the target appears in the UI with
+   the right controller ID and `board` attribute.
+2. On the board, do a dry run with `swupdate-client -d <bundle>.swu`. It checks
+   the signature, decryption and hashes without writing anything. Try a bundle
+   for another board too: it must be refused.
+3. Upload a bundle with `--assign <controller ID>`, and check that the action
+   closes as a success after the reboot.
+4. Test a rollback with an image that fails its health check, before the first
+   rollout.
 
 ## Operations
 
