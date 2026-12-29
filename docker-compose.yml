@@ -1,8 +1,8 @@
 # hawkBit update server for the BeagleBone Black OTA lab. Run it through
-# ./hawkbit.sh (it creates .env, checks the device address and configures the
-# tenant); see README.md.
+# ./hawkbit.sh (it creates .env, sets DEVICE_IP from the interface given to "up"
+# and configures the tenant); see README.md.
 #
-#   devices (10.0.0.0/24, quick-dhcp-server)
+#   devices (on the device link's subnet)
 #      |  http://${DEVICE_IP}:${DEVICE_PORT}/{tenant}/controller/...   (DDI only)
 #      v
 #   proxy (nginx) ---> hawkbit (monolith: DDI + Management API) ---> postgres
@@ -82,9 +82,9 @@ services:
       - hawkbit
 
   # Device-facing reverse proxy: only /{tenant}/controller/... is passed on.
-  # Published on the device link's host address only (quick-dhcp-server's
-  # LINK_IP), so Docker refuses to start it until that address exists:
-  # start quick-dhcp-server first (./hawkbit.sh up checks this).
+  # Published on the device link's host address only: ./hawkbit.sh up <iface>
+  # sets DEVICE_IP to that interface's address. The default is for the commands
+  # that don't need it, such as down and logs.
   proxy:
     image: nginx:1.30.9-alpine
     environment:
@@ -98,7 +98,7 @@ services:
       backend:
         ipv4_address: 172.31.77.10
     ports:
-      - "${DEVICE_IP:?run ./hawkbit.sh init first}:${DEVICE_PORT}:8080"
+      - "${DEVICE_IP:-127.0.0.1}:${DEVICE_PORT}:8080"
     depends_on:
       - hawkbit
 

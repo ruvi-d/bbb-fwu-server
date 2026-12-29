@@ -10,11 +10,12 @@ The server only stores and hands out `.swu` bundles that the build has
 already signed and encrypted. It never holds the signing key, the CA key or
 the AES key.
 
-The boards sit on the direct Ethernet link run by
-[quick-dhcp-server](https://github.com/ruvi-d/quick-dhcp-server) (host `10.0.0.1/24`, DHCP
-from `10.0.0.2`, NAT to the internet). hawkBit's device API is published
-on that link's host address, so it needs nothing from quick-dhcp-server
-beyond the address being up.
+hawkBit's device API is published on one network interface of the host, the
+*device link*, which you name when starting the server. Any interface with an
+IPv4 address that the boards can reach will do: a LAN port, Wi-Fi, or a direct
+Ethernet link run by
+[quick-dhcp-server](https://github.com/ruvi-d/quick-dhcp-server). The examples
+here use the last one, where the host is `10.0.0.1/24`.
 
 ```
  board (10.0.0.x)  --- http://10.0.0.1/DEFAULT/controller/v1/bbb-<mac> --->  proxy (nginx)
@@ -26,15 +27,15 @@ beyond the address being up.
 
 | Service | Image | Published on |
 |---|---|---|
-| `proxy` | `nginx:1.30.9-alpine` | `10.0.0.1:80`: only `/{tenant}/controller/...` (DDI), everything else 404 |
+| `proxy` | `nginx:1.30.9-alpine` | the device link's address, port 80: only `/{tenant}/controller/...` (DDI), everything else 404 |
 | `hawkbit` | `hawkbit/hawkbit-update-server:1.2.2` (DDI + Management API) | `127.0.0.1:8080` |
 | `ui` | `hawkbit/hawkbit-ui:1.2.2` | `127.0.0.1:8088` |
 | `postgres` | `postgres:17.12-alpine` | not published |
 
 **Lab only: plain HTTP.** There is no TLS on the device link. The gateway
 token travels in the clear, and so do the bundles, which are signed and
-encrypted anyway. Use this only on an isolated segment like
-quick-dhcp-server's.
+encrypted anyway. Use this only on an isolated or trusted network, such as
+quick-dhcp-server's link.
 
 ## Terminology
 
@@ -85,11 +86,17 @@ SWUpdate's "software set" and hawkBit's "distribution set" are unrelated.
 - Linux with Docker and the Compose v2 plugin, your user in the `docker`
   group. No root needed.
 - `curl`, `jq`, `ip`.
-- quick-dhcp-server started on the device NIC (`sudo ./setup.sh
-  start <iface>`), so `10.0.0.1` exists. Docker refuses to start the proxy
-  until it does.
-- A DHCP range larger than the number of boards you expect to support. Before
-  starting quick-dhcp-server, set `CLIENT_IP_START` and `CLIENT_IP_END` at the
+- A network interface with an IPv4 address, on the boards' network
+  (`ip -br -4 addr` lists them). If it has several, the first is used. The
+  address should not change, because it is built into the boards' image: use a
+  static address or a DHCP reservation.
+- A DHCP server for the boards, with a range larger than the number of boards
+  you expect to support.
+
+With quick-dhcp-server, `sudo ./setup.sh start <iface>` provides both:
+
+- It gives the interface the address `10.0.0.1`. Run it before `./hawkbit.sh up`.
+- For the DHCP range, before starting it, set `CLIENT_IP_START` and `CLIENT_IP_END` at the
   top of its `setup.sh`: for example, `10.0.0.2` to `10.0.0.20` gives 19
   addresses. Leave some spare, since a lease stays taken for 12 hours after a
   board is unplugged. If both are the same address, only one board gets a lease.
@@ -98,14 +105,18 @@ SWUpdate's "software set" and hawkBit's "distribution set" are unrelated.
 
 ```sh
 ./hawkbit.sh init         # once: .env with random passwords and gateway token (mode 600, git-ignored)
-./hawkbit.sh up           # start/update the containers, wait, configure the tenant
-./hawkbit.sh restart      # down, then up (the database and artifacts volumes stay)
+./hawkbit.sh up <iface>   # start/update the containers, wait, configure the tenant
+./hawkbit.sh restart <iface> # down, then up (the database and artifacts volumes stay)
 ./hawkbit.sh status       # containers, and checks of both endpoints
 ./hawkbit.sh local-conf   # HOCKEY_HAWKBIT_* lines for yocto local.conf
 ./hawkbit.sh logs hawkbit # follow a service's logs
 ./hawkbit.sh down         # stop (the database and artifacts volumes stay)
 ./hawkbit.sh purge        # stop and delete those volumes too (asks first; -y to skip)
 ```
+
+`<iface>` is the device link, for example `eth1`. It is not remembered: give it
+each time. To move the server to another interface, run `up` with the new one,
+and see [Changing the server's address](#changing-the-servers-address).
 
 `up` runs `configure`, which can also be run on its own. It is idempotent and:
 
@@ -134,12 +145,12 @@ Both users are in tenant `DEFAULT`, with passwords from `.env`:
 | `ci` | `REPOSITORY_ADMIN` | Uploads only: software modules, artifacts, distribution sets. It cannot assign to targets or change the tenant. |
 
 Passwords are set in plain text (`{noop}`) in the container's environment,
-from `.env`. To change one, edit `.env` and run `./hawkbit.sh up`. This does
+from `.env`. To change one, edit `.env` and run `./hawkbit.sh up <iface>`. This does
 not work for `DB_PASSWORD`: Postgres only reads it when it creates its volume.
 
 ## Device build ([yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky))
 
-Add the output of `./hawkbit.sh local-conf` to
+With the server running, add the output of `./hawkbit.sh local-conf` to
 `bitbake-builds/hockey-bbb-ota/build/conf/local.conf` (not tracked by git):
 
 ```
@@ -153,6 +164,17 @@ an `http://` URL there is no certificate. Each board shows up as
 `bbb-<eth0 MAC, no colons>` on its first poll (`HOCKEY_HAWKBIT_POLLDELAY`
 seconds after SWUpdate starts, then every polling time), with the
 attributes `board`, `hwrevision` and `version`.
+
+### Changing the server's address
+
+The URL is built into the image, so boards keep polling the old address until
+they run an image with the new one:
+
+1. Put the new `HOCKEY_HAWKBIT_URL` in `local.conf`, bump `HOCKEY_OTA_VERSION`
+   and build a bundle.
+2. Deploy it while the server is still on the old address, then run
+   `./hawkbit.sh up <new iface>`. Boards that missed it need a local install
+   with `swupdate-client`, or a reflash.
 
 ## Publish an update
 
@@ -205,7 +227,7 @@ Simulate a device (this creates target `bbb-test`):
 
 ```sh
 . ./.env
-curl -H "Authorization: GatewayToken $HAWKBIT_GATEWAY_TOKEN" http://10.0.0.1/DEFAULT/controller/v1/bbb-test
+curl -H "Authorization: GatewayToken $HAWKBIT_GATEWAY_TOKEN" http://<device link address>/DEFAULT/controller/v1/bbb-test
 ```
 
 The reply has `config.polling.sleep`. After a set is assigned to `bbb-test`
@@ -374,19 +396,19 @@ extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
   for v in db artifacts; do
       docker run --rm -v bbb-fwu-server_$v:/v:ro -v "$PWD/backup":/b alpine tar czf /b/$v.tgz -C /v .
   done
-  ./hawkbit.sh up
+  ./hawkbit.sh up <iface>
   ```
 
   Restore the same way into empty volumes (`tar xzf`), with the same `.env`
   (database password, token). Test the restore before relying on it.
 - **Starting over**: `./hawkbit.sh purge` removes the containers and both
   volumes: targets, action history, software modules and uploaded bundles.
-  `.env` is kept, so after `./hawkbit.sh up` the boards register again with
+  `.env` is kept, so after `./hawkbit.sh up <iface>` the boards register again with
   the same gateway token. There is no undo: take a backup first if in doubt.
   For new passwords and a new token as well, delete `.env` after the purge
   (not before) and run `./hawkbit.sh init`.
 - **Upgrading hawkBit**: change `HAWKBIT_VERSION` in `.env` (both
-  hawkBit images use it) and run `./hawkbit.sh up`. hawkBit migrates the
+  hawkBit images use it) and run `./hawkbit.sh up <iface>`. hawkBit migrates the
   database at start-up, so try the new version on a copy of the volumes
   first, and read the release notes.
 - **Logs and metrics** (Spring Boot actuator) are only reachable on
@@ -397,11 +419,11 @@ extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
   `./hawkbit.sh configure`. Boards that missed the update stop reaching the
   server. Move to per-target tokens before production.
 - **After a host reboot**: nothing starts by itself. Start
-  quick-dhcp-server, then run `./hawkbit.sh up`. The same goes for a
+  quick-dhcp-server if you use it, then run `./hawkbit.sh up <iface>`. The same goes for a
   container that crashes: it stays down until the next `up`.
-- **Reflashing a board with bbb-flasher** on the same NIC: stop
+- **Reflashing a board with bbb-flasher** on the same NIC, with quick-dhcp-server: stop
   quick-dhcp-server first (two DHCP servers can't share the link), start it
-  again afterwards, then run `./hawkbit.sh up` if the proxy is down (it
+  again afterwards, then run `./hawkbit.sh up <iface>` if the proxy is down (it
   normally keeps running: the published port comes back with the address).
   The freshly flashed board keeps its bbb-flasher lease (`192.168.77.x`)
   until it renews it, and can't reach `10.0.0.1` until then: power-cycle
@@ -412,8 +434,8 @@ extending `hockey-ota`. hawkBit locks a set type once a set uses it, and
 ## Not done yet
 
 - TLS on the device link: a reverse proxy certificate from a private CA
-  (`HOCKEY_HAWKBIT_CAFILE` on the device), with an IP SAN for `10.0.0.1`
-  or a DNS name served on the link.
+  (`HOCKEY_HAWKBIT_CAFILE` on the device), with an IP SAN for the
+  server's address or a DNS name served on the link.
 - Per-target security tokens, or mutual TLS, instead of the shared gateway
   token.
 - Failure-path tests (rollback, wrong signing key).

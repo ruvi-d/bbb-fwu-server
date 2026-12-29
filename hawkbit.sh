@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # Runs the hawkBit server for the BBB OTA lab. See README.md.
 #
-#   ./hawkbit.sh init         create .env with random passwords and token (once)
-#   ./hawkbit.sh up           start (or update) the containers, then configure
-#   ./hawkbit.sh restart      down, then up (keeps the volumes)
-#   ./hawkbit.sh configure    (again) set up the tenant and the software model
-#   ./hawkbit.sh status       containers, and whether DDI answers on the device link
-#   ./hawkbit.sh local-conf   print the HOCKEY_HAWKBIT_* lines for yocto local.conf
-#   ./hawkbit.sh logs [svc]   follow the logs
-#   ./hawkbit.sh down         stop and remove the containers (keeps the volumes)
-#   ./hawkbit.sh purge [-y]   down, and delete the volumes: database and artifacts
+#   ./hawkbit.sh init               create .env with random passwords and token (once)
+#   ./hawkbit.sh up <iface>         start (or update) the containers, then configure
+#   ./hawkbit.sh restart <iface>    down, then up (keeps the volumes)
+#   ./hawkbit.sh configure          (again) set up the tenant and the software model
+#   ./hawkbit.sh status             containers, and whether DDI answers on the device link
+#   ./hawkbit.sh local-conf         print the HOCKEY_HAWKBIT_* lines for yocto local.conf
+#   ./hawkbit.sh logs [svc]         follow the logs
+#   ./hawkbit.sh down               stop and remove the containers (keeps the volumes)
+#   ./hawkbit.sh purge [-y]         down, and delete the volumes: database and artifacts
 #
-# No root needed (docker group). The device link (DEVICE_IP, quick-dhcp-server's
-# LINK_IP) must be up before "up" and "restart".
+# <iface> is the network interface the boards are on (see "ip -br -4 addr"). It
+# must already have an IPv4 address: the device API is published there.
+# No root needed (docker group).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +39,6 @@ load_env() {
 	. "$ENV_FILE"
 	set +a
 	MGMT="http://127.0.0.1:${ADMIN_API_PORT}"
-	DDI="http://${DEVICE_IP}:${DEVICE_PORT}"
 }
 
 compose() { docker compose --project-directory "$DIR" "$@"; }
@@ -57,8 +57,7 @@ cmd_init() {
 HAWKBIT_VERSION=1.2.2
 HAWKBIT_TENANT=DEFAULT
 
-# Device link: quick-dhcp-server's LINK_IP. DDI is published here only.
-DEVICE_IP=10.0.0.1
+# Port of the device API (DDI), on the address of the interface given to "up".
 DEVICE_PORT=80
 
 # Admin side, on 127.0.0.1 only.
@@ -77,13 +76,23 @@ HAWKBIT_CI_PASSWORD=$(rand 24)
 # Gateway token shared by all devices (HOCKEY_HAWKBIT_GATEWAY_TOKEN).
 HAWKBIT_GATEWAY_TOKEN=$(rand 40)
 EOF
-	echo "Wrote $ENV_FILE (mode 600). Next: ./hawkbit.sh up"
+	echo "Wrote $ENV_FILE (mode 600). Next: ./hawkbit.sh up <iface>"
 }
 
-check_device_ip() {
-	if ! ip -o -4 addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$DEVICE_IP"; then
-		die "$DEVICE_IP is not on any interface: start quick-dhcp-server first (sudo ./setup.sh start <iface>)"
-	fi
+# find_device_ip <iface>: sets DEVICE_CIDR (address/prefix) and DEVICE_IP, which
+# docker-compose.yml publishes DDI on, from the interface's first IPv4 address.
+find_device_ip() {
+	local iface="${1:-}"
+	[[ -n "$iface" ]] || die "missing interface: ./hawkbit.sh up|restart <iface> (see: ip -br -4 addr)"
+	ip link show dev "$iface" >/dev/null 2>&1 || die "no such interface: $iface"
+	DEVICE_CIDR="$(ip -o -4 addr show dev "$iface" scope global | awk 'NR == 1 {print $4}')"
+	[[ -n "$DEVICE_CIDR" ]] || die "$iface has no IPv4 address"
+	export DEVICE_IP="${DEVICE_CIDR%/*}"
+}
+
+# Address:port that the running proxy is published on; empty if it is not running.
+device_addr() {
+	compose port proxy 8080 2>/dev/null || true
 }
 
 # api <method> <path> [curl args...]: Management API call as admin; prints the body,
@@ -113,7 +122,8 @@ wait_ready() {
 cmd_up() {
 	require_cmds docker curl jq ip
 	load_env
-	check_device_ip
+	find_device_ip "$@"
+	echo "Device link: $1, $DEVICE_CIDR"
 	compose up -d
 	wait_ready
 	cmd_configure
@@ -125,9 +135,9 @@ cmd_up() {
 cmd_restart() {
 	require_cmds docker curl jq ip
 	load_env
-	check_device_ip
+	find_device_ip "$@"
 	cmd_down
-	cmd_up
+	cmd_up "$@"
 }
 
 # Tenant configuration and software model. Idempotent: run it
@@ -156,7 +166,7 @@ cmd_configure() {
 	[[ -n "$os_id" ]] || die "built-in software module type 'os' not found"
 	# Older versions of this script called the type "full" os-bootloader.
 	if jq -e 'any(.content[]; .key == "os-bootloader")' <<<"$smtypes" >/dev/null; then
-		die "this server has the old module type os-bootloader (now: full): run ./hawkbit.sh purge, then up"
+		die "this server has the old module type os-bootloader (now: full): run ./hawkbit.sh purge, then up <iface>"
 	fi
 	full_id="$(jq -r '.content[] | select(.key == "full") | .id' <<<"$smtypes")"
 	if [[ -z "$full_id" ]]; then
@@ -190,9 +200,14 @@ cmd_status() {
 	load_env
 	compose ps
 	echo
-	local code
-	code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$DDI/" || true)"
-	echo "Device link $DDI/: HTTP $code (404 expected: only /{tenant}/controller/ is served there)"
+	local addr code
+	addr="$(device_addr)"
+	if [[ -n "$addr" ]]; then
+		code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$addr/" || true)"
+		echo "Device link http://$addr/: HTTP $code (404 expected: only /{tenant}/controller/ is served there)"
+	else
+		echo "Device link: the proxy is not running"
+	fi
 	code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -u "admin:${HAWKBIT_ADMIN_PASSWORD}" "$MGMT/rest/v1/system/configs" || true)"
 	echo "Management API $MGMT: HTTP $code (200 expected)"
 	echo "UI: http://127.0.0.1:${ADMIN_UI_PORT}  (admin / HAWKBIT_ADMIN_PASSWORD in .env)"
@@ -200,9 +215,12 @@ cmd_status() {
 
 cmd_local_conf() {
 	load_env
+	local addr
+	addr="$(device_addr)"
+	[[ -n "$addr" ]] || die "the proxy is not running: run ./hawkbit.sh up <iface> first"
 	cat <<EOF
 # hawkBit (bbb-fwu-server). Plain HTTP on the lab device link.
-HOCKEY_HAWKBIT_URL = "http://${DEVICE_IP}$( [[ "$DEVICE_PORT" == 80 ]] || echo ":$DEVICE_PORT")"
+HOCKEY_HAWKBIT_URL = "http://${addr%:80}"
 HOCKEY_HAWKBIT_TENANT = "${HAWKBIT_TENANT}"
 HOCKEY_HAWKBIT_GATEWAY_TOKEN = "${HAWKBIT_GATEWAY_TOKEN}"
 EOF
@@ -238,13 +256,13 @@ cmd_purge() {
 
 case "${1:-}" in
 init) cmd_init ;;
-up) cmd_up ;;
-restart) cmd_restart ;;
+up) shift; cmd_up "$@" ;;
+restart) shift; cmd_restart "$@" ;;
 configure) cmd_configure ;;
 status) cmd_status ;;
 local-conf) cmd_local_conf ;;
 logs) shift; cmd_logs "$@" ;;
 down) cmd_down ;;
 purge) shift; cmd_purge "$@" ;;
-*) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+*) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
