@@ -34,16 +34,15 @@ beyond the address being up.
 **Lab only: plain HTTP.** There is no TLS on the device link. The gateway
 token travels in the clear, and so do the bundles, which are signed and
 encrypted anyway. Use this only on an isolated segment like
-quick-dhcp-server's. TLS is the first thing to add before any other use (see
-[Not done yet](#not-done-yet)).
+quick-dhcp-server's.
 
 ## Requirements
 
 - Linux with Docker and the Compose v2 plugin, your user in the `docker`
   group. No root needed.
 - `curl`, `jq`, `ip`.
-- quick-dhcp-server started on the device NIC (`sudo ./setup-routing.sh
-  <iface> start`), so `10.0.0.1` exists. Docker refuses to start the proxy
+- quick-dhcp-server started on the device NIC (`sudo ./setup.sh
+  start <iface>`), so `10.0.0.1` exists. Docker refuses to start the proxy
   until it does.
 
 ## Use
@@ -193,9 +192,9 @@ afterwards, in the UI or with
   works. Then change `HAWKBIT_GATEWAY_TOKEN` in `.env` and run
   `./hawkbit.sh configure`. Boards that missed the update stop reaching the
   server. Move to per-target tokens before production.
-- **After a host reboot**: `postgres`, `hawkbit` and `ui` restart by
-  themselves. The proxy can't bind `10.0.0.1` until quick-dhcp-server
-  has run again, so start quick-dhcp-server, then run `./hawkbit.sh up`.
+- **After a host reboot**: nothing starts by itself. Start
+  quick-dhcp-server, then run `./hawkbit.sh up`. The same goes for a
+  container that crashes: it stays down until the next `up`.
 - **Reflashing a board with bbb-flasher** on the same NIC: stop
   quick-dhcp-server first (two DHCP servers can't share the link), start it
   again afterwards, then run `./hawkbit.sh up` if the proxy is down (it

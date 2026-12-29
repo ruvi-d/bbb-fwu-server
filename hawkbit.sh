@@ -80,7 +80,7 @@ EOF
 
 check_device_ip() {
 	if ! ip -o -4 addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$DEVICE_IP"; then
-		die "$DEVICE_IP is not on any interface: start quick-dhcp-server first (sudo ./setup-routing.sh start)"
+		die "$DEVICE_IP is not on any interface: start quick-dhcp-server first (sudo ./setup.sh start <iface>)"
 	fi
 }
 

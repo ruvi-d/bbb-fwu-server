@@ -28,7 +28,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-    restart: unless-stopped
 
   # The monolith serves DDI (devices) and the Management API on 8080. It runs
   # the database migrations itself at start-up. DMF / RabbitMQ are off by
@@ -69,7 +68,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    restart: unless-stopped
 
   # Web UI. It logs in to the Management API with the user's own credentials.
   ui:
@@ -82,7 +80,6 @@ services:
       - "127.0.0.1:${ADMIN_UI_PORT}:8088"
     depends_on:
       - hawkbit
-    restart: unless-stopped
 
   # Device-facing reverse proxy: only /{tenant}/controller/... is passed on.
   # Published on the device link's host address only (quick-dhcp-server's
@@ -104,7 +101,6 @@ services:
       - "${DEVICE_IP:?run ./hawkbit.sh init first}:${DEVICE_PORT}:8080"
     depends_on:
       - hawkbit
-    restart: unless-stopped
 
 networks:
   backend:
