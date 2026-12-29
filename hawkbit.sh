@@ -8,6 +8,7 @@
 #   ./hawkbit.sh local-conf   print the HOCKEY_HAWKBIT_* lines for yocto local.conf
 #   ./hawkbit.sh logs [svc]   follow the logs
 #   ./hawkbit.sh down         stop and remove the containers (keeps the volumes)
+#   ./hawkbit.sh purge [-y]   down, and delete the volumes: database and artifacts
 #
 # No root needed (docker group). The device link (DEVICE_IP, quick-dhcp-server's
 # LINK_IP) must be up before "up".
@@ -201,6 +202,24 @@ cmd_down() {
 	compose down
 }
 
+# Deletes everything hawkBit knows: targets, history, software, uploaded bundles.
+# Keeps .env. -y skips the confirmation.
+cmd_purge() {
+	local answer=""
+	case "${1:-}" in
+	-y | --yes) answer=yes ;;
+	"") ;;
+	*) die "purge: unknown option: $1" ;;
+	esac
+	load_env
+	if [[ "$answer" != yes ]]; then
+		echo "This deletes the hawkBit database and all uploaded artifacts, for good (.env is kept)."
+		read -r -p "Type 'yes' to continue: " answer || true
+		[[ "$answer" == yes ]] || die "purge: aborted, nothing deleted"
+	fi
+	compose down --volumes
+}
+
 case "${1:-}" in
 init) cmd_init ;;
 up) cmd_up ;;
@@ -209,5 +228,6 @@ status) cmd_status ;;
 local-conf) cmd_local_conf ;;
 logs) shift; cmd_logs "$@" ;;
 down) cmd_down ;;
-*) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+purge) shift; cmd_purge "$@" ;;
+*) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

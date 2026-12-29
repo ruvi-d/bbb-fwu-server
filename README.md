@@ -54,6 +54,7 @@ quick-dhcp-server's.
 ./hawkbit.sh local-conf   # HOCKEY_HAWKBIT_* lines for yocto local.conf
 ./hawkbit.sh logs hawkbit # follow a service's logs
 ./hawkbit.sh down         # stop (the database and artifacts volumes stay)
+./hawkbit.sh purge        # stop and delete those volumes too (asks first; -y to skip)
 ```
 
 `up` runs `configure`, which can also be run on its own. It is idempotent and:
@@ -181,6 +182,10 @@ afterwards, in the UI or with
 
   Restore the same way into empty volumes (`tar xzf`), with the same `.env`
   (database password, token). Test the restore before relying on it.
+- **Starting over**: `./hawkbit.sh purge` removes the containers and both
+  volumes: targets, action history, software modules and uploaded bundles.
+  `.env` is kept, so after `./hawkbit.sh up` the boards register again with
+  the same gateway token. There is no undo: take a backup first if in doubt.
 - **Upgrading hawkBit**: change `HAWKBIT_VERSION` in `.env` (all three
   hawkBit images use it) and run `./hawkbit.sh up`. hawkBit migrates the
   database at start-up, so try the new version on a copy of the volumes
