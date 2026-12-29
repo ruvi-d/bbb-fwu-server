@@ -3,6 +3,7 @@
 #
 #   ./hawkbit.sh init         create .env with random passwords and token (once)
 #   ./hawkbit.sh up           start (or update) the containers, then configure
+#   ./hawkbit.sh restart      down, then up (keeps the volumes)
 #   ./hawkbit.sh configure    (again) set up the tenant and the software model
 #   ./hawkbit.sh status       containers, and whether DDI answers on the device link
 #   ./hawkbit.sh local-conf   print the HOCKEY_HAWKBIT_* lines for yocto local.conf
@@ -11,7 +12,7 @@
 #   ./hawkbit.sh purge [-y]   down, and delete the volumes: database and artifacts
 #
 # No root needed (docker group). The device link (DEVICE_IP, quick-dhcp-server's
-# LINK_IP) must be up before "up".
+# LINK_IP) must be up before "up" and "restart".
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -116,6 +117,17 @@ cmd_up() {
 	compose up -d
 	wait_ready
 	cmd_configure
+}
+
+# Recreates the containers, so changes to .env, docker-compose.yml and the nginx
+# template all take effect. Checks what "up" needs first, so that a missing device
+# link doesn't leave a running server stopped.
+cmd_restart() {
+	require_cmds docker curl jq ip
+	load_env
+	check_device_ip
+	cmd_down
+	cmd_up
 }
 
 # Tenant configuration and software model. Idempotent: run it
@@ -227,11 +239,12 @@ cmd_purge() {
 case "${1:-}" in
 init) cmd_init ;;
 up) cmd_up ;;
+restart) cmd_restart ;;
 configure) cmd_configure ;;
 status) cmd_status ;;
 local-conf) cmd_local_conf ;;
 logs) shift; cmd_logs "$@" ;;
 down) cmd_down ;;
 purge) shift; cmd_purge "$@" ;;
-*) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+*) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

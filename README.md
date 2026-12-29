@@ -55,6 +55,7 @@ quick-dhcp-server's.
 ```sh
 ./hawkbit.sh init         # once: .env with random passwords and gateway token (mode 600, git-ignored)
 ./hawkbit.sh up           # start/update the containers, wait, configure the tenant
+./hawkbit.sh restart      # down, then up (the database and artifacts volumes stay)
 ./hawkbit.sh status       # containers, and checks of both endpoints
 ./hawkbit.sh local-conf   # HOCKEY_HAWKBIT_* lines for yocto local.conf
 ./hawkbit.sh logs hawkbit # follow a service's logs
