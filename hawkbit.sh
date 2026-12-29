@@ -248,7 +248,7 @@ sign_csr() {
 	serial="$(openssl rand -hex 16)"
 	file="$DEVICE_ISSUED_DIR/${id}_$serial.pem"
 	openssl x509 -req -sha256 -days "$DEVICE_DAYS" -CA "$DEVICE_CA_CERT" -CAkey "$DEVICE_CA_KEY" \
-		-set_serial "0x$serial" -set_subject "/O=bbb-fwu-server/CN=$id" -out "$file.tmp" -extfile <(printf '%s\n' \
+		-set_serial "0x$serial" -subj "/O=bbb-fwu-server/CN=$id" -out "$file.tmp" -extfile <(printf '%s\n' \
 			'basicConstraints=critical,CA:FALSE' \
 			'keyUsage=critical,digitalSignature' \
 			'extendedKeyUsage=clientAuth' \
