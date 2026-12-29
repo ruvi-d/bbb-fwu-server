@@ -44,7 +44,7 @@ compose() { docker compose --project-directory "$DIR" "$@"; }
 
 cmd_init() {
 	if [[ -f "$ENV_FILE" ]]; then
-		echo ".env exists, keeping it (delete it to start over: the database keeps the old token config until 'configure')."
+		echo ".env exists, keeping it. To start over, run ./hawkbit.sh purge BEFORE deleting it: the database volume keeps the old DB_PASSWORD, so hawkBit can't log in with a new one."
 		return 0
 	fi
 	umask 077
@@ -120,8 +120,8 @@ cmd_up() {
 
 # Tenant configuration and software model. Idempotent: run it
 # again after changing the token or polling times in .env.
-#   software module types: os (built in: root filesystem only, hockey-update-rootfs)
-#                          os-bootloader (root filesystem and bootloader, hockey-update)
+#   software module types: os (built in: root filesystem only, hockey-update-os)
+#                          full (root filesystem and bootloader, hockey-update-full)
 #   distribution set type: hockey-ota, one module of either type (swu-upload.sh
 #                          puts exactly one in each set); the tenant's default.
 cmd_configure() {
@@ -138,16 +138,20 @@ cmd_configure() {
 			"pollingOverdueTime": $overdue
 		}' | api PUT /rest/v1/system/configs -H 'Content-Type: application/json' --data-binary @- >/dev/null
 
-	local smtypes os_id osb_id
+	local smtypes os_id full_id
 	smtypes="$(api GET '/rest/v1/softwaremoduletypes?limit=100')"
 	os_id="$(jq -r '.content[] | select(.key == "os") | .id' <<<"$smtypes")"
 	[[ -n "$os_id" ]] || die "built-in software module type 'os' not found"
-	osb_id="$(jq -r '.content[] | select(.key == "os-bootloader") | .id' <<<"$smtypes")"
-	if [[ -z "$osb_id" ]]; then
-		echo "Creating software module type os-bootloader"
-		osb_id="$(jq -n '[{
-				key: "os-bootloader", name: "OS + bootloader", maxAssignments: 1, minArtifacts: 1,
-				description: "Root filesystem and bootloader (MLO, u-boot.img, boot.scr): hockey-update bundles. The bootloader is not A/B: roll out slowly."
+	# Older versions of this script called the type "full" os-bootloader.
+	if jq -e 'any(.content[]; .key == "os-bootloader")' <<<"$smtypes" >/dev/null; then
+		die "this server has the old module type os-bootloader (now: full): run ./hawkbit.sh purge, then up"
+	fi
+	full_id="$(jq -r '.content[] | select(.key == "full") | .id' <<<"$smtypes")"
+	if [[ -z "$full_id" ]]; then
+		echo "Creating software module type full"
+		full_id="$(jq -n '[{
+				key: "full", name: "OS + bootloader", maxAssignments: 1, minArtifacts: 1,
+				description: "Root filesystem and bootloader (MLO, u-boot.img, boot.scr): hockey-update-full bundles. The bootloader is not A/B: roll out slowly."
 			}]' | api POST /rest/v1/softwaremoduletypes -H 'Content-Type: application/json' --data-binary @- |
 			jq -r '.[0].id')"
 	fi
@@ -157,17 +161,17 @@ cmd_configure() {
 	ds_id="$(jq -r '.content[] | select(.key == "hockey-ota") | .id' <<<"$dstypes")"
 	if [[ -z "$ds_id" ]]; then
 		echo "Creating distribution set type hockey-ota"
-		ds_id="$(jq -n --argjson os "$os_id" --argjson osb "$osb_id" '[{
+		ds_id="$(jq -n --argjson os "$os_id" --argjson full "$full_id" '[{
 				key: "hockey-ota", name: "Hockey OTA",
-				description: "One .swu bundle: one software module, of type os (rootfs only) or os-bootloader.",
-				optionalmodules: [{id: $os}, {id: $osb}]
+				description: "One .swu bundle: one software module, of type os (rootfs only) or full.",
+				optionalmodules: [{id: $os}, {id: $full}]
 			}]' | api POST /rest/v1/distributionsettypes -H 'Content-Type: application/json' --data-binary @- |
 			jq -r '.[0].id')"
 	fi
 	api PUT /rest/v1/system/configs/default.ds.type -H 'Content-Type: application/json' \
 		--data-binary "{\"value\": $ds_id}" >/dev/null
 
-	echo "Software module types: os (id $os_id), os-bootloader (id $osb_id); distribution set type hockey-ota (id $ds_id, default)"
+	echo "Software module types: os (id $os_id), full (id $full_id); distribution set type hockey-ota (id $ds_id, default)"
 }
 
 cmd_status() {

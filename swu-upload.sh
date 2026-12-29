@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Uploads one signed and encrypted .swu bundle to hawkBit through the
 # Management API, ready for CI:
-#   1. create a software module (type from the file name: hockey-update-rootfs-*
-#      -> os, hockey-update-* -> os-bootloader);
+#   1. create a software module (type from the file name: hockey-update-os-*
+#      -> os, hockey-update-full-* -> full);
 #   2. upload the .swu as its only artifact (hawkBit checks the SHA-256);
 #   3. create a distribution set (type hockey-ota) holding just that module;
 #   4. optionally assign the set to targets.
 #
 # Usage: swu-upload.sh --version <HOCKEY_OTA_VERSION> [options] <bundle.swu>
 #   --version V        version of the module and set (the image's HOCKEY_OTA_VERSION)
-#   --type T           os | os-bootloader (default: from the file name)
-#   --name N           module and set name (default: hockey-update-rootfs or hockey-update)
+#   --type T           os | full (default: from the file name)
+#   --name N           module and set name (default: hockey-update-os or hockey-update-full)
 #   --description D    free text for the module and the set
 #   --assign ID        assign the new set to target ID (repeatable), e.g. bbb-d05fb8fe11d9
 #   --action-type T    forced (default) or soft; both install at once on the device.
 #                      Never use maintenance windows (see README.md)
 #
-# A symlink (the deploy folder's hockey-update-rootfs-beaglebone-yocto.swu) is
+# A symlink (the deploy folder's hockey-update-os-beaglebone-yocto.swu) is
 # resolved, so hawkBit gets the timestamped file name, which must end in .swu.
 #
 # Server and credentials come from the environment, else from .env next to
@@ -26,13 +26,13 @@
 #   HAWKBIT_ASSIGN_USER, HAWKBIT_ASSIGN_PASSWORD
 #                                    for --assign; default admin / HAWKBIT_ADMIN_PASSWORD
 #                                    (the ci user may not assign)
-# Prints the distribution set id on the last line of stdout.
+# Prints the distribution set id on stdout, also if --assign then fails.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() { echo "swu-upload.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 for c in curl jq sha256sum; do
 	command -v "$c" >/dev/null 2>&1 || die "missing command: $c"
@@ -60,11 +60,11 @@ BASE="$(basename "$FILE")"
 [[ "$BASE" == *.swu ]] || die "$BASE: the artifact name must end in .swu (the device skips anything else)"
 
 case "$BASE" in
-hockey-update-rootfs-*) : "${TYPE:=os}" "${NAME:=hockey-update-rootfs}" ;;
-hockey-update-*) : "${TYPE:=os-bootloader}" "${NAME:=hockey-update}" ;;
+hockey-update-os-*) : "${TYPE:=os}" "${NAME:=hockey-update-os}" ;;
+hockey-update-full-*) : "${TYPE:=full}" "${NAME:=hockey-update-full}" ;;
 *) [[ -n "$TYPE" && -n "$NAME" ]] || die "$BASE: unknown bundle name, give --type and --name" ;;
 esac
-case "$TYPE" in os | os-bootloader) ;; *) die "--type must be os or os-bootloader" ;; esac
+case "$TYPE" in os | full) ;; *) die "--type must be os or full" ;; esac
 case "$ACTION_TYPE" in forced | soft) ;; *) die "--action-type must be forced or soft" ;; esac
 
 if [[ -f "$DIR/.env" ]]; then
@@ -97,10 +97,17 @@ SHA256="$(sha256sum "$FILE" | cut -d' ' -f1)"
 SM_ID=""
 cleanup() {
 	# A module without its artifact (or without a set) is useless: remove it.
-	[[ -n "$SM_ID" ]] && api "$USER_" "$PASS_" DELETE "/rest/v1/softwaremodules/$SM_ID" >/dev/null 2>&1 &&
+	[[ -n "$SM_ID" ]] || return 0
+	if api "$USER_" "$PASS_" DELETE "/rest/v1/softwaremodules/$SM_ID" >/dev/null 2>&1; then
 		echo "Removed software module $SM_ID after the failure" >&2
+	else
+		echo "Could not remove software module $SM_ID: delete it before retrying" >&2
+	fi
 }
-trap cleanup ERR
+# On EXIT, so that it also runs after Ctrl-C or a cancelled CI job.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Software module $NAME $VERSION ($TYPE)" >&2
 SM_ID="$(json_post /rest/v1/softwaremodules "$(jq -n --arg n "$NAME" --arg v "$VERSION" --arg t "$TYPE" --arg d "$DESC" \
@@ -116,7 +123,7 @@ echo "Distribution set $NAME $VERSION" >&2
 DS_ID="$(json_post /rest/v1/distributionsets "$(jq -n --arg n "$NAME" --arg v "$VERSION" --arg d "$DESC" --argjson sm "$SM_ID" \
 	'[{name: $n, version: $v, type: "hockey-ota", description: $d, modules: [{id: $sm}]}]')" | jq -r '.[0].id')"
 SM_ID="" # done: keep the module from here on
-trap - ERR
+echo "$DS_ID"
 
 if [[ ${#ASSIGN[@]} -gt 0 ]]; then
 	AU="${HAWKBIT_ASSIGN_USER:-admin}"
@@ -124,8 +131,7 @@ if [[ ${#ASSIGN[@]} -gt 0 ]]; then
 	[[ -n "$AP" ]] || die "set $DS_ID is uploaded, but there are no credentials for --assign (HAWKBIT_ASSIGN_USER/PASSWORD)"
 	body="$(printf '%s\n' "${ASSIGN[@]}" | jq -R . | jq -s --arg t "$ACTION_TYPE" 'map({id: ., type: $t})')"
 	res="$(api "$AU" "$AP" POST "/rest/v1/distributionsets/$DS_ID/assignedTargets" \
-		-H 'Content-Type: application/json' --data-binary "$body")"
+		-H 'Content-Type: application/json' --data-binary "$body")" ||
+		die "set $DS_ID is uploaded, but assigning it failed: assign it in the UI"
 	echo "Assigned to ${ASSIGN[*]} ($ACTION_TYPE): $(jq -c '{assigned, alreadyAssigned, total}' <<<"$res")" >&2
 fi
-
-echo "$DS_ID"

@@ -11,8 +11,8 @@ already signed and encrypted. It never holds the signing key, the CA key or
 the AES key.
 
 The boards sit on the direct Ethernet link run by
-[quick-dhcp-server](../quick-dhcp-server) (host `10.0.0.1/24`, DHCP
-`10.0.0.2`–`.20`, NAT to the internet). hawkBit's device API is published
+[quick-dhcp-server](https://github.com/ruvi-d/quick-dhcp-server) (host `10.0.0.1/24`, DHCP
+from `10.0.0.2`, NAT to the internet). hawkBit's device API is published
 on that link's host address, so it needs nothing from quick-dhcp-server
 beyond the address being up.
 
@@ -44,6 +44,11 @@ quick-dhcp-server's.
 - quick-dhcp-server started on the device NIC (`sudo ./setup.sh
   start <iface>`), so `10.0.0.1` exists. Docker refuses to start the proxy
   until it does.
+- A DHCP range larger than the number of boards you expect to support. Before
+  starting quick-dhcp-server, set `CLIENT_IP_START` and `CLIENT_IP_END` at the
+  top of its `setup.sh`: for example, `10.0.0.2` to `10.0.0.20` gives 19
+  addresses. Leave some spare, since a lease stays taken for 12 hours after a
+  board is unplugged. If both are the same address, only one board gets a lease.
 
 ## Use
 
@@ -66,8 +71,8 @@ quick-dhcp-server's.
 
   | Kind | Key | Holds |
   |---|---|---|
-  | Software module type | `os` (built in, max 1 per set) | `hockey-update-rootfs-*.swu`: root filesystem only |
-  | Software module type | `os-bootloader` (max 1 per set, needs an artifact) | `hockey-update-*.swu`: root filesystem and bootloader |
+  | Software module type | `os` (built in, max 1 per set) | `hockey-update-os-*.swu`: root filesystem only |
+  | Software module type | `full` (max 1 per set, needs an artifact) | `hockey-update-full-*.swu`: root filesystem and bootloader |
   | Distribution set type | `hockey-ota` (tenant default) | one module of either type |
 
 The UI is at <http://127.0.0.1:8088>. The Management API and its Swagger UI
@@ -84,7 +89,8 @@ Both users are in tenant `DEFAULT`, with passwords from `.env`:
 | `ci` | `REPOSITORY_ADMIN` | Uploads only: software modules, artifacts, distribution sets. It cannot assign to targets or change the tenant. |
 
 Passwords are set in plain text (`{noop}`) in the container's environment,
-from `.env`. To change one, edit `.env` and run `./hawkbit.sh up`.
+from `.env`. To change one, edit `.env` and run `./hawkbit.sh up`. This does
+not work for `DB_PASSWORD`: Postgres only reads it when it creates its volume.
 
 ## Device build ([yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky))
 
@@ -109,14 +115,14 @@ Build the bundle with a new `HOCKEY_OTA_VERSION`, then:
 
 ```sh
 ./swu-upload.sh --version 0.2.0 \
-    ~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb-ota/build/tmp/deploy/images/beaglebone-yocto/hockey-update-rootfs-beaglebone-yocto.swu
+    ~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb-ota/build/tmp/deploy/images/beaglebone-yocto/hockey-update-os-beaglebone-yocto.swu
 ```
 
-It creates the software module (`hockey-update-rootfs` / `hockey-update`,
-type from the file name), uploads the `.swu` as its only artifact (the
+It creates the software module (`hockey-update-os` / `hockey-update-full`,
+type `os` / `full`, from the file name), uploads the `.swu` as its only artifact (the
 symlink is resolved, so hawkBit gets the timestamped name, and hawkBit
 checks the SHA-256), and creates a distribution set with the same name and
-version. It prints the set's id on the last line. A name and version that
+version. It prints the set's id on stdout. A name and version that
 already exist are refused: bump the version.
 
 To deploy it to one board at once, add `--assign bbb-<mac>` (repeatable;
@@ -144,7 +150,7 @@ and credentials from the environment instead of `.env`: `HAWKBIT_MGMT_URL`,
   by default; keep it that way, or allow at least 15 minutes.
 - **Rollouts**: groups with an error threshold, for example 1 board, then
   10 %, then the rest, stopping when a group's error rate goes over the
-  threshold. Roll out `os-bootloader` sets more slowly, with a smaller first
+  threshold. Roll out `full` sets more slowly, with a smaller first
   group: the bootloader is not A/B, and a board whose bootloader update fails
   needs a reflash.
 
@@ -186,7 +192,9 @@ afterwards, in the UI or with
   volumes: targets, action history, software modules and uploaded bundles.
   `.env` is kept, so after `./hawkbit.sh up` the boards register again with
   the same gateway token. There is no undo: take a backup first if in doubt.
-- **Upgrading hawkBit**: change `HAWKBIT_VERSION` in `.env` (all three
+  For new passwords and a new token as well, delete `.env` after the purge
+  (not before) and run `./hawkbit.sh init`.
+- **Upgrading hawkBit**: change `HAWKBIT_VERSION` in `.env` (both
   hawkBit images use it) and run `./hawkbit.sh up`. hawkBit migrates the
   database at start-up, so try the new version on a copy of the volumes
   first, and read the release notes.
@@ -218,3 +226,7 @@ afterwards, in the UI or with
 - Per-target security tokens, or mutual TLS, instead of the shared gateway
   token.
 - Failure-path tests (rollback, wrong signing key).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
